@@ -1,0 +1,11 @@
+# Ignorer le fichier de variables personnelles (Secrets)
+terraform.tfvars
+
+# Ignorer les fichiers d'état d'OpenTofu (contiennent aussi des secrets en clair)
+*.tfstate
+*.tfstate.backup
+.terraform/
+.terraform.lock.hcl
+
+# Ignorer les logs
+*.log
