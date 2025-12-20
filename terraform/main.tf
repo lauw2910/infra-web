@@ -12,7 +12,7 @@ resource "proxmox_vm_qemu" "k8s_nodes" {
   
   # ... (le reste de la configuration CPU, RAM, Network est identique) ...
   
-  memory = 4096
+  memory = 8192
   cpu {
     cores = 2
     type  = "host"
