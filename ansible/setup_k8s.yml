@@ -2,20 +2,20 @@
 # ==========================================================
 # PARTIE 1 : CONFIGURATION COMMUNE (Master + Workers)
 # ==========================================================
-- hosts: all:!bastion  # On prépare tous les nœuds sauf le bastion
+- hosts: all:!bastion
   become: yes
   tasks:
-    - name: 1.1 - Désactiver le Swap immédiatement
+    - name: 1.1 - Désactiver le Swap
       command: swapoff -a
       when: ansible_swaptotal_mb > 0
 
-    - name: 1.2 - Supprimer le Swap de /etc/fstab (persistance)
+    - name: 1.2 - Supprimer le Swap de /etc/fstab
       replace:
         path: /etc/fstab
         regexp: '^([^#].*?\sswap\s+.*)$'
         replace: '# \1'
 
-    - name: 1.3 - Configurer les modules noyau (Overlay & Netfilter)
+    - name: 1.3 - Configurer les modules noyau
       copy:
         dest: /etc/modules-load.d/k8s.conf
         content: |
@@ -27,7 +27,7 @@
         modprobe overlay
         modprobe br_netfilter
 
-    - name: 1.5 - Configurer les paramètres Sysctl (Réseau K8s)
+    - name: 1.5 - Configurer les paramètres Sysctl
       copy:
         dest: /etc/sysctl.d/k8s.conf
         content: |
@@ -38,29 +38,30 @@
     - name: 1.6 - Appliquer Sysctl
       command: sysctl --system
 
-    - name: 1.7 - Installer Containerd et outils K8s
+    - name: 1.7 - Installer Containerd et outils de base
       apt:
-        name: [apt-transport-https, ca-certificates, curl, gnupg, containerd]
+        name: [apt-transport-https, ca-certificates, curl, gnupg, containerd, python3-pip]
         state: present
         update_cache: yes
 
-    - name: 1.8 - Configuration du depot Kubernetes v1.30
+    - name: 1.8 - Configurer Containerd (SystemdCgroup)
       shell: |
-        mkdir -p /etc/apt/keyrings
+        mkdir -p /etc/containerd
+        containerd config default > /etc/containerd/config.toml
+        sed -i 's/SystemdCgroup = false/SystemdCgroup = true/g' /etc/containerd/config.toml
+        systemctl restart containerd
+
+    - name: 1.9 - Ajouter le dépôt Kubernetes v1.30 (Version robuste)
+      shell: |
+        # Nettoyage des anciennes clés pour éviter les conflits
         rm -f /etc/apt/keyrings/k8s.gpg
+        mkdir -p /etc/apt/keyrings
+        # Téléchargement et conversion de la clé
         curl -fsSL https://pkgs.k8s.io/core:/stable:/v1.30/deb/Release.key | gpg --dearmor -o /etc/apt/keyrings/k8s.gpg
+        # Configuration du dépôt
         echo "deb [signed-by=/etc/apt/keyrings/k8s.gpg] https://pkgs.k8s.io/core:/stable:/v1.30/deb/ /" > /etc/apt/sources.list.d/kubernetes.list
       args:
         executable: /bin/bash
-
-    - name: 1.9 - Installation des paquets
-      apt:
-        name: 
-          - kubelet
-          - kubeadm
-          - kubectl
-        state: present
-        update_cache: yes
 
     - name: 1.10 - Installer Kubeadm, Kubelet et Kubectl
       apt:
@@ -68,14 +69,8 @@
         state: present
         update_cache: yes
 
-    - name: 1.11 - Bloquer la version des paquets
-      dpkg_selections:
-        name: "{{ item }}"
-        selection: hold
-      loop: [kubelet, kubeadm, kubectl]
-
 # ==========================================================
-# PARTIE 2 : INITIALISATION DU MASTER
+# PARTIE 2 : INITIALISATION DU MASTER ET AUTOMATISATION
 # ==========================================================
 - hosts: master
   become: yes
@@ -85,7 +80,7 @@
       args:
         creates: /etc/kubernetes/admin.conf
 
-    - name: 2.2 - Configurer Kubectl pour l'utilisateur laurent sur Master
+    - name: 2.2 - Configurer Kubectl pour l'utilisateur laurent
       shell: |
         mkdir -p /home/laurent/.kube
         cp -i /etc/kubernetes/admin.conf /home/laurent/.kube/config
@@ -93,9 +88,29 @@
       args:
         creates: /home/laurent/.kube/config
 
+    - name: 2.2bis - Installer la bibliothèque Python Kubernetes (nécessaire pour Ansible)
+      pip:
+        name: kubernetes
+        state: present
+        extra_args: --break-system-packages  # Force l'installation sur Debian 12+
+
+    - name: 2.2ter - Attendre que l'API soit prête (évite Connection Refused)
+      wait_for:
+        port: 6443
+        delay: 10
+        timeout: 60
+
     - name: 2.3 - Installer le plugin réseau Canal
-      become: false
-      command: kubectl apply -f https://raw.githubusercontent.com/projectcalico/calico/v3.27.2/manifests/canal.yaml
+      shell: kubectl apply -f https://raw.githubusercontent.com/projectcalico/calico/v3.27.2/manifests/canal.yaml
+      environment:
+        KUBECONFIG: /etc/kubernetes/admin.conf
+      become: yes
+
+    - name: 2.3bis - Installer Nginx Ingress Controller
+      shell: kubectl apply -f https://raw.githubusercontent.com/kubernetes/ingress-nginx/controller-v1.10.1/deploy/static/provider/baremetal/deploy.yaml
+      environment:
+        KUBECONFIG: /etc/kubernetes/admin.conf
+      become: yes
 
     - name: 2.4 - Générer la commande de join
       command: kubeadm token create --print-join-command
@@ -127,7 +142,7 @@
       when: not kubelet_exists.stat.exists
 
 # ==========================================================
-# PARTIE 4 : CONFIGURATION DU BASTION POUR LA GESTION
+# PARTIE 4 : CONFIGURATION BASTION ET DÉPLOIEMENT APP
 # ==========================================================
 - hosts: bastion
   become: yes
