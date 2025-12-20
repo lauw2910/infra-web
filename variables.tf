@@ -28,13 +28,16 @@ default = "DEPLOY-CT"
 }
 variable "template" {
 type = string
-default = "debian-12template"
+default = "debian-12-template"
+}
+variable "ssh_user" {
+  type    = string
+  default = "laurent"
 }
 variable "ssh_public_key" {
   type = string
 }
-variable "password" {
-type = string
-sensitive = true
+variable "nombre" {
+  type    = number
 }
 
