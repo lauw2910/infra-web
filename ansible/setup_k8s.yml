@@ -100,13 +100,23 @@
         delay: 10
         timeout: 60
 
-    - name: 2.3 - Installer le plugin réseau Canal
-      shell: kubectl apply -f https://raw.githubusercontent.com/projectcalico/calico/v3.27.2/manifests/canal.yaml
+    - name: 2.3 - Télécharger le manifeste Canal
+      get_url:
+        url: https://raw.githubusercontent.com/projectcalico/calico/v3.27.2/manifests/canal.yaml
+        dest: /tmp/canal.yaml
+
+    - name: 2.3bis - Ajuster le CIDR (10.5.0.0/16) dans le fichier Canal
+      replace:
+        path: /tmp/canal.yaml
+        regexp: '10.244.0.0/16'
+        replace: '10.5.0.0/16'
+
+    - name: 2.3ter - Appliquer le plugin réseau Canal modifié
+      shell: kubectl apply -f /tmp/canal.yaml
       environment:
         KUBECONFIG: /etc/kubernetes/admin.conf
-      become: yes
 
-    - name: 2.3bis - Installer Nginx Ingress Controller
+    - name: 2.4bis - Installer Nginx Ingress Controller
       shell: kubectl apply -f https://raw.githubusercontent.com/kubernetes/ingress-nginx/controller-v1.10.1/deploy/static/provider/baremetal/deploy.yaml
       environment:
         KUBECONFIG: /etc/kubernetes/admin.conf
