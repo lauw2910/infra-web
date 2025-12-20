@@ -1,0 +1,161 @@
+---
+# ==========================================================
+# PARTIE 1 : CONFIGURATION COMMUNE (Master + Workers)
+# ==========================================================
+- hosts: all:!bastion  # On prépare tous les nœuds sauf le bastion
+  become: yes
+  tasks:
+    - name: 1.1 - Désactiver le Swap immédiatement
+      command: swapoff -a
+      when: ansible_swaptotal_mb > 0
+
+    - name: 1.2 - Supprimer le Swap de /etc/fstab (persistance)
+      replace:
+        path: /etc/fstab
+        regexp: '^([^#].*?\sswap\s+.*)$'
+        replace: '# \1'
+
+    - name: 1.3 - Configurer les modules noyau (Overlay & Netfilter)
+      copy:
+        dest: /etc/modules-load.d/k8s.conf
+        content: |
+          overlay
+          br_netfilter
+
+    - name: 1.4 - Charger les modules noyau
+      shell: |
+        modprobe overlay
+        modprobe br_netfilter
+
+    - name: 1.5 - Configurer les paramètres Sysctl (Réseau K8s)
+      copy:
+        dest: /etc/sysctl.d/k8s.conf
+        content: |
+          net.bridge.bridge-nf-call-iptables = 1
+          net.bridge.bridge-nf-call-ip6tables = 1
+          net.ipv4.ip_forward = 1
+
+    - name: 1.6 - Appliquer Sysctl
+      command: sysctl --system
+
+    - name: 1.7 - Installer Containerd et outils K8s
+      apt:
+        name: [apt-transport-https, ca-certificates, curl, gnupg, containerd]
+        state: present
+        update_cache: yes
+
+    - name: 1.8 - Configuration du depot Kubernetes v1.30
+      shell: |
+        mkdir -p /etc/apt/keyrings
+        rm -f /etc/apt/keyrings/k8s.gpg
+        curl -fsSL https://pkgs.k8s.io/core:/stable:/v1.30/deb/Release.key | gpg --dearmor -o /etc/apt/keyrings/k8s.gpg
+        echo "deb [signed-by=/etc/apt/keyrings/k8s.gpg] https://pkgs.k8s.io/core:/stable:/v1.30/deb/ /" > /etc/apt/sources.list.d/kubernetes.list
+      args:
+        executable: /bin/bash
+
+    - name: 1.9 - Installation des paquets
+      apt:
+        name: 
+          - kubelet
+          - kubeadm
+          - kubectl
+        state: present
+        update_cache: yes
+
+    - name: 1.10 - Installer Kubeadm, Kubelet et Kubectl
+      apt:
+        name: [kubelet, kubeadm, kubectl]
+        state: present
+        update_cache: yes
+
+    - name: 1.11 - Bloquer la version des paquets
+      dpkg_selections:
+        name: "{{ item }}"
+        selection: hold
+      loop: [kubelet, kubeadm, kubectl]
+
+# ==========================================================
+# PARTIE 2 : INITIALISATION DU MASTER
+# ==========================================================
+- hosts: master
+  become: yes
+  tasks:
+    - name: 2.1 - Init du Cluster sur le Master
+      shell: kubeadm init --pod-network-cidr=10.5.0.0/16 --node-name k8s-master --cri-socket /run/containerd/containerd.sock
+      args:
+        creates: /etc/kubernetes/admin.conf
+
+    - name: 2.2 - Configurer Kubectl pour l'utilisateur laurent sur Master
+      shell: |
+        mkdir -p /home/laurent/.kube
+        cp -i /etc/kubernetes/admin.conf /home/laurent/.kube/config
+        chown laurent:laurent /home/laurent/.kube/config
+      args:
+        creates: /home/laurent/.kube/config
+
+    - name: 2.3 - Installer le plugin réseau Canal
+      become: false
+      command: kubectl apply -f https://raw.githubusercontent.com/projectcalico/calico/v3.27.2/manifests/canal.yaml
+
+    - name: 2.4 - Générer la commande de join
+      command: kubeadm token create --print-join-command
+      register: join_command_raw
+
+    - name: 2.5 - Stocker la commande de join en mémoire
+      set_fact:
+        join_command: "{{ join_command_raw.stdout }}"
+
+    - name: 2.6 - Récupérer le fichier de config pour le Bastion
+      fetch:
+        src: /etc/kubernetes/admin.conf
+        dest: /tmp/admin.conf
+        flat: yes
+
+# ==========================================================
+# PARTIE 3 : JOIN AUTOMATIQUE DES WORKERS
+# ==========================================================
+- hosts: workers
+  become: yes
+  tasks:
+    - name: 3.1 - Vérifier si le worker est déjà dans le cluster
+      stat:
+        path: /etc/kubernetes/kubelet.conf
+      register: kubelet_exists
+
+    - name: 3.2 - Rejoindre le cluster
+      shell: "{{ hostvars[groups['master'][0]]['join_command'] }}"
+      when: not kubelet_exists.stat.exists
+
+# ==========================================================
+# PARTIE 4 : CONFIGURATION DU BASTION POUR LA GESTION
+# ==========================================================
+- hosts: bastion
+  become: yes
+  tasks:
+    - name: 4.1 - Créer le dossier .kube pour l'utilisateur laurent
+      file:
+        path: /home/laurent/.kube
+        state: directory
+        owner: laurent
+        group: laurent
+        mode: '0755'
+
+    - name: 4.2 - Installer Kubectl sur le bastion
+      apt:
+        name: kubectl
+        state: present
+        update_cache: yes
+
+    - name: 4.3 - Copier le fichier de config K8s vers le dossier de l'utilisateur
+      copy:
+        src: /tmp/admin.conf
+        dest: /home/laurent/.kube/config
+        owner: laurent
+        group: laurent
+        mode: '0600'
+
+    - name: 4.4 - Installation de K9s (Supervision Santé)
+      shell: |
+        curl -L https://github.com/derailed/k9s/releases/download/v0.32.4/k9s_Linux_amd64.tar.gz | tar xz -C /usr/local/bin k9s
+      args:
+        creates: /usr/local/bin/k9s
